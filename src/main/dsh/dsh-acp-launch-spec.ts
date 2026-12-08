@@ -12,6 +12,18 @@ import {
   type StructuredAgentSessionHistory
 } from '../native-chat/conversation-adoption/structured-agent-cli-conversations'
 import { DSH_TRANSCRIPT_IMPORT } from './dsh-transcript-import'
+import {
+  DSH_JSONL_ID,
+  DSH_PROJECTION_CACHE_ID,
+  DSH_SQLITE_ID,
+  dshPersistenceOverrides
+} from './dsh-listing-persistence'
+import {
+  dshUserHome,
+  mergeDshLaunchArgs,
+  readDshLaunchArgs,
+  resolveDshUserLaunchArgs
+} from './dsh-user-launch-args'
 
 // Chats and terminals share DSH's session store under `$DSH_HOME/sessions`; `--resume` reopens by id.
 const DSH_SESSION_HISTORY: StructuredAgentSessionHistory = {
@@ -63,13 +75,35 @@ function dshInstallDirectories(input: {
 }
 
 /** Redirects a listing session's persistence to Orca's temp folder so user history stays untouched. */
-async function dshListingSessionFolderArgs(folder: string, args: string[]): Promise<string[]> {
+async function dshListingSessionFolderArgs(
+  folder: string,
+  args: string[],
+  env: Readonly<Record<string, string>>
+): Promise<string[]> {
   const sessionsRoot = join(folder, 'sessions')
   await mkdir(sessionsRoot, { recursive: true, mode: 0o700 })
   const patchPath = join(folder, 'listing-persistence.patch.json')
+  const { profile, patches } = readDshLaunchArgs(args)
+  const dshHome = resolveDshHomeForEnv(env, dshUserHome(env))
+  const overrides = await dshPersistenceOverrides(
+    [
+      join(dshHome, 'profiles', profile ?? 'acp', 'cordis.patch.yml'),
+      join(dshHome, 'cordis.patch.yml'),
+      ...patches
+    ],
+    sessionsRoot
+  )
   const patch = JSON.stringify([
-    { id: 'session-persistence-jsonl', config: { root: sessionsRoot } },
-    { id: 'session-query-sqlite', disabled: true }
+    ...(overrides.some((row) => row.id === DSH_JSONL_ID)
+      ? []
+      : [{ id: DSH_JSONL_ID, config: { root: sessionsRoot } }]),
+    ...(overrides.some((row) => row.id === DSH_SQLITE_ID)
+      ? []
+      : [{ id: DSH_SQLITE_ID, disabled: true }]),
+    ...(overrides.some((row) => row.id === DSH_PROJECTION_CACHE_ID)
+      ? []
+      : [{ id: DSH_PROJECTION_CACHE_ID, disabled: true }]),
+    ...overrides
   ])
   await writeFile(patchPath, patch, { mode: 0o600 })
   return [...args, '--patch', patchPath]
@@ -111,6 +145,14 @@ export const DSH_LAUNCH_SPEC: AcpLaunchSpec = {
   // The terminal agent's Command setting runs `dsh-tui`, not the official `dsh` ACP server.
   ignoreAgentCommandSetting: true,
   args: () => [...ACP_CHAT_COMMAND_IGNORING_TERMINAL.dsh.args],
+  userLaunchArgs: (tokens, env) =>
+    resolveDshUserLaunchArgs(tokens, {
+      homePath: dshUserHome(env),
+      platform: process.platform,
+      // Catalogs are account-scoped: a relative overlay must not vary with the chat's folder.
+      workspaceCwd: resolveDshHomeForEnv(env, dshUserHome(env))
+    }),
+  mergeLaunchArgs: mergeDshLaunchArgs,
   env: {},
   scrubEnvironment: (env, inherited) => scrubDshAcpEnvironment(env, inherited),
   dialect: DSH_ACP_DIALECT,
@@ -125,15 +167,24 @@ export const DSH_LAUNCH_SPEC: AcpLaunchSpec = {
     listsOnDemand: true,
     argsInSessionFolder: dshListingSessionFolderArgs
   },
-  modelConfigFiles: ({ env, homePath }) => {
+  modelConfigFiles: ({ env, homePath, args }) => {
     const dshHome = resolveDshHomeForEnv(env, homePath)
+    const { profile, patches } = readDshLaunchArgs(args ?? [])
+    const selected = profile ?? 'acp'
+    // DSH applies the invoking directory's .env before the harness home's.
     return [
-      join(dshHome, 'cordis.patch.yml'),
-      join(dshHome, '.credentials.yaml'),
-      join(dshHome, 'settings.yml'),
-      join(dshHome, 'storages', 'settings.json'),
-      join(dshHome, 'profiles', 'acp', 'cordis.patch.yml'),
-      join(dshHome, 'profiles', 'acp', 'package.json')
+      ...new Set([
+        join(homePath, '.env'),
+        join(dshHome, '.env'),
+        join(dshHome, 'cordis.patch.yml'),
+        join(dshHome, '.credentials.yaml'),
+        join(dshHome, 'settings.yml'),
+        join(dshHome, 'settings.yaml'),
+        join(dshHome, 'storages', 'settings.json'),
+        join(dshHome, 'profiles', selected, 'cordis.patch.yml'),
+        join(dshHome, 'profiles', selected, 'package.json'),
+        ...patches
+      ])
     ]
   },
   instructions: deliverDshInstructions,

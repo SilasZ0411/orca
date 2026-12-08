@@ -35,6 +35,7 @@ import { checkAcpLaunchVersion } from '../launch/acp-launch-version'
 import { prepareAcpListingAccount } from './acp-listing-account'
 import { acpLaunchSpecForAccount } from '../launch/acp-launch-command'
 import { acpProcessCwd, type AcpLaunchInvocationDeps } from '../launch/acp-launch-invocation'
+import { composedLaunchArgs } from '../launch/acp-launch-args'
 import { resolveAcpLaunchInvocation } from '../launch/acp-structured-launch-resolution'
 import {
   readSessionModels,
@@ -95,12 +96,14 @@ export function createAcpModelCatalogProbe(
         resolveWorkingDirectory: () => cwd
       })
     assertStructuredAgentResolutionCurrent(operation)
+    const launchArgs = await composedLaunchArgs(spec, env, deps.resolveLaunchArgs, cwd)
     const { inputStamp, configEffortsInput } = await acpModelCatalogStampWithConfig(spec, {
       command,
       prefixArgs,
       env,
       homePath: cwd,
-      workspace
+      workspace,
+      args: discovery.kind === 'command' ? discovery.args : launchArgs
     })
     return {
       answerSignIn: spec.signIn?.answered,
@@ -136,7 +139,7 @@ export function createAcpModelCatalogProbe(
           await prepareAcpListingAccount(spec, env, antigravityChatAuth, current, envToDelete)
           const launch = {
             command,
-            args: [...prefixArgs, ...spec.args({ fullAccess: false, pluginDirs: [] })],
+            args: [...prefixArgs, ...launchArgs],
             cwd: await acpProcessCwd({ spec, cwd, env }),
             // A shared tool process started by this listing keeps its environment for later chats.
             ...(spec.sharedToolProcess
@@ -189,7 +192,9 @@ export function createAcpModelCatalogProbe(
               let listingProcess: ProviderAcquisitionConnection | undefined
               try {
                 assertStructuredAgentResolutionCurrent(operation)
-                const base = spec.args({ fullAccess: false, pluginDirs: [], model })
+                const base = model
+                  ? spec.args({ fullAccess: false, pluginDirs: [], model })
+                  : launchArgs
                 const auth = { env, antigravityChatAuth }
                 const listed =
                   folderArgs && folder ? await folderArgs(folder.path, base, env, auth) : base

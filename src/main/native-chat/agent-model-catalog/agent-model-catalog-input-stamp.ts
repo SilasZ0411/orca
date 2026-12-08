@@ -60,6 +60,7 @@ async function fileStamp(
 export async function agentModelCatalogInputStamp(input: {
   command: string
   prefixArgs?: readonly string[]
+  launchArgs?: readonly string[]
   cwd: string
   env: NodeJS.ProcessEnv
   configFiles?: readonly string[]
@@ -94,6 +95,7 @@ export async function agentModelCatalogInputStamp(input: {
         await fileStamp(executable),
         script ? await fileStamp(script) : null,
         input.prefixArgs ?? [],
+        ...(input.launchArgs ? [input.launchArgs] : []),
         env,
         await Promise.all(
           (input.configFiles ?? []).map((file) =>

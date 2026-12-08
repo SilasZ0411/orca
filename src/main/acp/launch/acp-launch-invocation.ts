@@ -21,6 +21,8 @@ export type AcpLaunchInvocationDeps = {
   resolveLaunchEnv?: (agent: string) => Record<string, string>
   /** Reread per acquisition; absent uses the stock command. */
   resolveCommandSettings?: () => AcpLaunchSettings
+  /** Saved Arguments for catalog probes, which have no chat record. */
+  resolveLaunchArgs?: () => Promise<readonly string[]> | readonly string[]
   /** Optional environment refresh after a missing-program lookup. */
   refreshEnvironmentAfterMiss?: (askedAt: number) => Promise<void>
   /** Resolves relative PATH entries against the launch directory. */
@@ -52,6 +54,20 @@ export async function acpProcessCwd(launch: {
   return (await launch.spec.processCwd?.({ cwd: launch.cwd, env: launch.env })) ?? launch.cwd
 }
 
+/** Filters saved Arguments through a spec; probes and chats resolve the same launcher flags. */
+export async function acpUserLaunchArgs(
+  spec: Pick<AcpLaunchSpec, 'userLaunchArgs'>,
+  env: Readonly<Record<string, string>>,
+  resolveLaunchArgs?: () => Promise<readonly string[]> | readonly string[],
+  cwd?: string
+): Promise<string[]> {
+  if (!spec.userLaunchArgs) {
+    return []
+  }
+  const raw = resolveLaunchArgs ? await resolveLaunchArgs() : []
+  return spec.userLaunchArgs(raw, env, cwd)
+}
+
 /** Resolves user launch overrides (filtered user args and fullAccess under `own`), gated off for read-only/tool-free runs. */
 export async function resolveAcpLaunchUserOverrides(
   invocation: Pick<AcpLaunchInvocation, 'spec' | 'env' | 'kept'>,
@@ -72,8 +88,12 @@ export async function resolveAcpLaunchUserOverrides(
   let userArgs: string[] = []
   if (allowUserOverrides && kept !== 'only' && spec.userLaunchArgs) {
     try {
-      const raw = resolveLaunchArgs ? await resolveLaunchArgs() : (basis.record.launchArgs ?? [])
-      userArgs = spec.userLaunchArgs(raw, env, cwd)
+      userArgs = await acpUserLaunchArgs(
+        spec,
+        env,
+        resolveLaunchArgs ?? (() => basis.record.launchArgs ?? []),
+        cwd
+      )
     } catch (error) {
       if (!kept) {
         throw error

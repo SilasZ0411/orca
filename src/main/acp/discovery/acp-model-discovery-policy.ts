@@ -8,6 +8,8 @@ export type AcpModelConfigInput = {
   env: Readonly<Record<string, string>>
   homePath: string
   directory: string
+  /** Composed launcher args, when a spec's profile or patches name config files. */
+  args?: readonly string[]
   /** Bytes already read while stamping inputs; absent keys did not exist or exceeded the cap. */
   configFiles?: ReadonlyMap<string, Buffer>
 }

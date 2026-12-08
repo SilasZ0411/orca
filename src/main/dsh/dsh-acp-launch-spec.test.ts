@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -12,6 +12,7 @@ import { resolveProviderChildEnv } from '../provider-process/provider-process-la
 import { structuredAgentLaunchEnv } from '../runtime/agent-session/environment/structured-agent-launch-env'
 import { composeStructuredLaunch } from '../runtime/agent-session/launch/structured-agent-launch-composition'
 import { DSH_LAUNCH_SPEC, scrubDshAcpEnvironment } from './dsh-acp-launch-spec'
+import { acpModelCatalogInputStamp } from '../acp/discovery/acp-model-catalog-input-stamp'
 
 const folders: string[] = []
 afterEach(() => {
@@ -167,5 +168,174 @@ describe('DSH ACP environment isolation (#58846)', () => {
     )
     expect(posixEnv).toEqual({ dsh_permission_mode: 'custom' })
     expect(posixRemoved).toEqual(['DSH_PERMISSION_MODE'])
+  })
+})
+
+describe('DSH profile and patch composition (#57788)', () => {
+  function userArgs(home: string, workspace: string): string[] {
+    return (
+      DSH_LAUNCH_SPEC.userLaunchArgs?.(
+        ['--profile', 'web', '--patch', 'custom.patch.json'],
+        { HOME: home, DSH_HOME: home },
+        workspace
+      ) ?? []
+    )
+  }
+
+  function mergedArgs(home: string, workspace: string): string[] {
+    return (
+      DSH_LAUNCH_SPEC.mergeLaunchArgs?.(
+        DSH_LAUNCH_SPEC.args({ fullAccess: false, pluginDirs: [] }),
+        userArgs(home, workspace)
+      ) ?? []
+    )
+  }
+
+  it('composes one profile, orders patches, and isolates alternate persistence plugins', async () => {
+    const root = tempDir('dsh-compose-')
+    const home = join(root, 'home')
+    const workspace = join(root, 'workspace')
+    const folder = join(root, 'listing')
+    mkdirSync(home, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const patch = join(home, 'custom.patch.json')
+    const sessionsRoot = join(folder, 'sessions')
+    writeFileSync(
+      patch,
+      JSON.stringify([
+        { id: 'session-persistence-jsonl', disabled: true },
+        {
+          id: 'alternate-session-persistence',
+          name: '@deepseek-ai/dsh-session-persistence-jsonl',
+          config: { root: join(home, 'user-history') }
+        }
+      ])
+    )
+    const merged = mergedArgs(home, workspace)
+    expect(merged).toEqual(['--profile', 'web', '--patch', patch])
+    expect(mergedArgs(home, join(root, 'other-workspace'))).toEqual(merged)
+    const discovery = DSH_LAUNCH_SPEC.modelDiscovery
+    if (discovery.kind !== 'session' || !discovery.argsInSessionFolder) {
+      throw new Error('DSH must list models in a disposable session')
+    }
+    const listing = await discovery.argsInSessionFolder(folder, merged, { DSH_HOME: home })
+    expect(listing.filter((arg) => arg === '--profile')).toEqual(['--profile'])
+    expect(listing.slice(-2)).toEqual(['--patch', join(folder, 'listing-persistence.patch.json')])
+    const rows: unknown = JSON.parse(readFileSync(listing.at(-1) ?? '', 'utf8'))
+    expect(rows).toEqual([
+      { id: 'session-query-sqlite', disabled: true },
+      { id: 'session-projection-cache', disabled: true },
+      { id: 'session-persistence-jsonl', disabled: true },
+      { id: 'alternate-session-persistence', config: { root: sessionsRoot } }
+    ])
+  })
+
+  it('stamps the selected profile and patch edits so cached catalogs expire', async () => {
+    const root = tempDir('dsh-stamp-')
+    const home = join(root, 'home')
+    const workspace = join(root, 'workspace')
+    mkdirSync(home, { recursive: true })
+    mkdirSync(workspace, { recursive: true })
+    const patch = join(home, 'custom.patch.json')
+    writeFileSync(patch, '[]')
+    const env = { DSH_HOME: home }
+    const merged = mergedArgs(home, workspace)
+    const configFiles =
+      DSH_LAUNCH_SPEC.modelConfigFiles?.({
+        env,
+        homePath: home,
+        directory: workspace,
+        args: merged
+      }) ?? []
+    expect(configFiles).toContain(join(home, 'profiles', 'web', 'cordis.patch.yml'))
+    expect(configFiles).toContain(join(home, 'profiles', 'web', 'package.json'))
+    expect(configFiles).toContain(patch)
+    const stamp = (args: readonly string[], atWorkspace = workspace) =>
+      acpModelCatalogInputStamp(DSH_LAUNCH_SPEC, {
+        command: DSH_LAUNCH_SPEC.command,
+        prefixArgs: [],
+        env,
+        homePath: home,
+        workspace: atWorkspace,
+        args
+      })
+    const webStamp = await stamp(merged)
+    const acpStamp = await stamp(['--profile', 'acp', '--patch', patch])
+    expect(acpStamp).not.toBe(webStamp)
+    expect(await stamp(merged)).toBe(webStamp)
+    expect(await stamp(merged, join(root, 'other-workspace'))).toBe(webStamp)
+    writeFileSync(patch, '[{ "id": "custom" }]')
+    expect(await stamp(merged)).not.toBe(webStamp)
+  })
+
+  it('stamps PR-3c env and legacy settings files alongside the selected profile and overlays', () => {
+    const root = tempDir('dsh-pr3c-')
+    const home = join(root, 'home')
+    const dshHome = join(home, '.dsh')
+    const patch = join(home, 'custom.patch.json')
+    const files =
+      DSH_LAUNCH_SPEC.modelConfigFiles?.({
+        env: { HOME: home },
+        homePath: home,
+        directory: home,
+        args: ['--profile', 'web', '--patch', patch]
+      }) ?? []
+    expect(files).toContain(join(home, '.env'))
+    expect(files).toContain(join(dshHome, '.env'))
+    expect(files).toContain(join(dshHome, 'settings.yaml'))
+    expect(files).toContain(join(dshHome, 'profiles', 'web', 'cordis.patch.yml'))
+    expect(files).toContain(patch)
+    expect(new Set(files).size).toBe(files.length)
+  })
+
+  it('applies profile patches before home patches when isolating persistence', async () => {
+    const root = tempDir('dsh-layers-')
+    const home = join(root, 'home')
+    const folder = join(root, 'listing')
+    mkdirSync(join(home, 'profiles', 'custom'), { recursive: true })
+    writeFileSync(
+      join(home, 'profiles', 'custom', 'cordis.patch.yml'),
+      '- id: session-persistence-jsonl\n  disabled: true\n'
+    )
+    writeFileSync(
+      join(home, 'cordis.patch.yml'),
+      '- id: session-persistence-jsonl\n  disabled: false\n'
+    )
+    const discovery = DSH_LAUNCH_SPEC.modelDiscovery
+    if (discovery.kind !== 'session' || !discovery.argsInSessionFolder) {
+      throw new Error('DSH must list models in a disposable session')
+    }
+    const listing = await discovery.argsInSessionFolder(folder, ['--profile', 'custom'], {
+      DSH_HOME: home
+    })
+    const rows: unknown = JSON.parse(readFileSync(listing.at(-1) ?? '', 'utf8'))
+    expect(rows).toEqual([
+      { id: 'session-query-sqlite', disabled: true },
+      { id: 'session-projection-cache', disabled: true },
+      { id: 'session-persistence-jsonl', config: { root: join(folder, 'sessions') } }
+    ])
+  })
+
+  it('disables session-projection-cache by default without touching storage-json', async () => {
+    const root = tempDir('dsh-projcache-')
+    const home = join(root, 'home')
+    const folder = join(root, 'listing')
+    mkdirSync(home, { recursive: true })
+    const discovery = DSH_LAUNCH_SPEC.modelDiscovery
+    if (discovery.kind !== 'session' || !discovery.argsInSessionFolder) {
+      throw new Error('DSH must list models in a disposable session')
+    }
+    const listing = await discovery.argsInSessionFolder(folder, ['--profile', 'acp'], {
+      DSH_HOME: home
+    })
+    const rows: unknown = JSON.parse(readFileSync(listing.at(-1) ?? '', 'utf8'))
+    expect(rows).toContainEqual({ id: 'session-projection-cache', disabled: true })
+    const configFiles =
+      DSH_LAUNCH_SPEC.modelConfigFiles?.({
+        env: { DSH_HOME: home },
+        homePath: home,
+        directory: home
+      }) ?? []
+    expect(configFiles).toContain(join(home, 'storages', 'settings.json'))
   })
 })

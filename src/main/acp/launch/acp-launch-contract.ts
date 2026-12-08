@@ -149,6 +149,8 @@ export type AcpLaunchSpec = {
     env: Readonly<Record<string, string>>,
     cwd?: string
   ): string[]
+  /** Composes launcher flags with filtered user args; absent concatenates both lists. */
+  mergeLaunchArgs?(baseArgs: readonly string[], userArgs: readonly string[]): string[]
   /** Whether `permissionMode === 'own'` launches with full-access flags per the agent's own config. */
   ownPermissionGrantsFullAccess?(env: Readonly<Record<string, string>>): Promise<boolean>
   /** The model (name or id) the agent's own settings start it on, which its ACP server does not

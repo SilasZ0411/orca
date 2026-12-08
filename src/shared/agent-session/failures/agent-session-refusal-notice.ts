@@ -115,7 +115,10 @@ function reasonParts(
       {
         failure: { kind: 'startFailed', argumentProblem },
         surface: 'rejection',
-        context: { ...context, agentName: argumentProblem.agent }
+        context: {
+          ...context,
+          agentName: argumentProblem.agent === 'dsh' ? 'DeepSeek Harness' : argumentProblem.agent
+        }
       }
     ]
   }

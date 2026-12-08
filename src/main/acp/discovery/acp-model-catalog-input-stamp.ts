@@ -11,21 +11,28 @@ export async function acpModelCatalogInputStamp(
     env: Record<string, string>
     homePath: string
     workspace: string
+    args?: readonly string[]
   },
   onConfigFileRead?: (file: string, bytes: Buffer) => void
 ): Promise<string> {
-  const { command, prefixArgs, env, homePath, workspace } = input
+  const { command, prefixArgs, env, homePath, workspace, args } = input
   const directories = new Set([
     homePath,
     ...(spec.modelDiscovery.kind === 'command' && workspace ? [workspace] : [])
   ])
-  const configFiles = spec.modelConfigFiles?.({ env, homePath, directory: workspace || homePath })
+  const configFiles = spec.modelConfigFiles?.({
+    env,
+    homePath,
+    directory: workspace || homePath,
+    ...(args ? { args } : {})
+  })
   return JSON.stringify(
     await Promise.all(
       [...directories].map((directory) =>
         agentModelCatalogInputStamp({
           command,
           prefixArgs,
+          ...(args ? { launchArgs: args } : {}),
           cwd: directory,
           env,
           // Every directory reads the same config files; stamp them once.
